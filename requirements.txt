@@ -1,0 +1,20 @@
+numpy==2.5.3
+scipy==1.18.1
+pandas==3.0.5
+numba==0.68.1
+POT==0.9.7.post1
+scikit-learn==1.9.1
+pyarrow==27.0.0
+pillow==13.0.0
+netCDF4==1.7.6
+h5py==3.16.0
+# competing methods
+jax==0.12.2
+flax==0.12.12
+optax==0.2.9
+ott-jax==0.6.0
+spams-bin==2.7.0
+faiss-cpu==1.16.1
+treelib==1.8.0
+pygsp==0.6.1
+pybind11==3.1.0
