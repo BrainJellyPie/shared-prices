@@ -6,7 +6,6 @@ import os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import json, core, data, other_costs as general, competing_methods as methods, numpy as np, pandas as pd, numba as nb, ot
-from scipy.optimize import nnls
 from benchmark import RESULTS, TABLES, SELECTIONS, approximate_costs, key, optimal_costs, select
 
 
@@ -34,10 +33,9 @@ def estimate(L, f, I, K):
 
 
 def sliced_regression(M, C, X, I, K, B, w):
-    """Nonnegative regression on the sliced quantities. The first B pairs are solved and have the costs w."""
-    Z = np.stack(list(methods.sliced_family(M, C, X, I, K, np.random.default_rng(0)).values()), 1)
-    c, _ = nnls(Z[:B] / w[:, None], np.ones(B))
-    return Z[B:] @ c
+    """Regression on the sliced quantities. The first B pairs are solved and have the costs w."""
+    F = methods.sliced_family(M, C, X, I, K, np.random.default_rng(0))
+    return methods.sliced_regression(F, np.arange(B), w)[B:]
 
 
 # bounds from single solved pairs, with numerical examples of their properties
@@ -340,13 +338,14 @@ def sliced_family_power(M, X, I, K, power, c):
     U /= np.linalg.norm(U, axis=1, keepdims=True)
     P = U @ X.T
     Z = _slices_power(M, P, np.argsort(P, 1), c, I, K, power)
+    E = methods.extreme_lines(M, c, X, U, Z, I, K, power)
     s, l = Z[..., 0].astype(float), Z[..., 1].astype(float)
     mean = l.mean()
     e = (s + 1e-6 * mean) / (s + 1e-6 * mean).sum(1, keepdims=True)
     q = -10 * l / mean
     q = np.exp(q - q.max(1, keepdims=True))
     q /= q.sum(1, keepdims=True)
-    return dict(sw=s.mean(1), pwd=l.mean(1), ebsw=(e * s).sum(1), est=(q * l).sum(1), maxsw=s.max(1), swgg=l.min(1))
+    return dict(sw=s.mean(1), pwd=l.mean(1), ebsw=(e * s).sum(1), est=(q * l).sum(1), maxsw=E[:, 0], swgg=E[:, 1])
 
 
 def powers(n=100, share=0.01):
@@ -371,20 +370,19 @@ def powers(n=100, share=0.01):
                 W = general.optimal_costs(M, c)
                 e, b, _ = general.shared_prices(M, c, P)
                 l, u = b[:, 1], b[:, 3]
-            F = (
-                methods.sliced_family(M, c, X, I, K, np.random.default_rng(0))
-                if p == 1
-                else sliced_family_power(M, X, I, K, p, c)
-            )
-            Z = np.stack(list(F.values()), 1)
-            g, _ = nnls(Z[at] / W[at][:, None], np.ones(len(at)))
+            if p <= 1:  # a power up to one is again a distance and has its own coordinates
+                F = methods.sliced_family(M, c, methods.coordinates(c), I, K, np.random.default_rng(0))
+            else:
+                F = sliced_family_power(M, X, I, K, p, c)
+            q = max(p, 1.0)  # for powers above one, the costs and the quantities enter as Wasserstein distances of this order
+            g = methods.sliced_regression({k: v ** (1 / q) for k, v in F.items()}, at, W[at] ** (1 / q)) ** q
             rows.append(
                 dict(
                     collection=name,
                     cost=label,
                     power=p,
                     error=np.mean(np.abs(e / W - 1)[rest]),
-                    regression=np.mean(np.abs(Z @ g / W - 1)[rest]),
+                    regression=np.mean(np.abs(g / W - 1)[rest]),
                     lower=np.mean((l / W)[rest]),
                     upper=np.mean((u / W)[rest]),
                     violations=int((l > W * (1 + 1e-9)).sum() + (u < W * (1 - 1e-9)).sum()),

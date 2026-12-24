@@ -90,18 +90,139 @@ def _slices(M, P, order, C, I, K):
     return out
 
 
+@nb.njit(**J)
+def _line(t, X, x0, y0, a, b, C, power, g):
+    """Cost along the line t (power of the distance), cost of the same plan between the original places, and gradient g of the
+    first cost. x0 and y0 are the occupied places of the distributions a and b."""
+    p = X @ t
+    o1, o2 = x0[np.argsort(p[x0])], y0[np.argsort(p[y0])]
+    g[:] = 0
+    i = j = 0
+    ra, rb = a[o1[0]], b[o2[0]]
+    s1 = s2 = 0.0
+    while True:
+        w = min(ra, rb)
+        x, y = o1[i], o2[j]
+        q = p[x] - p[y]
+        s1 += w * abs(q) ** power
+        s2 += w * C[x, y]
+        e = w * power * max(abs(q), 1e-9) ** (power - 1)
+        if q < 0:
+            e = -e
+        for k in range(len(g)):
+            g[k] += e * (X[x, k] - X[y, k])
+        ra -= w
+        rb -= w
+        if ra <= 1e-15:
+            i += 1
+            if i == len(o1):
+                break
+            ra = a[o1[i]]
+        if rb <= 1e-15:
+            j += 1
+            if j == len(o2):
+                break
+            rb = b[o2[j]]
+    return s1, s2
+
+
+@nb.njit(**J)
+def _extreme_lines(M, X, C, U, first, second, I, K, power=1.0, steps=40):
+    """Largest cost along a line (column 0) and smallest cost of a plan from a line (column 1), searched over all directions.
+    The search starts from the best of the lines U (rows first and second), from the line through both mean positions and
+    from the first three axes. It follows the gradient for the largest cost, and random changes of decreasing size for the
+    smallest cost."""
+    np.random.seed(0)
+    d = X.shape[1]
+    out = np.empty((len(I), 2))
+    g, h = np.empty(d), np.empty(d)
+    starts = np.zeros((6, d))
+    for t in range(len(I)):
+        a, b = M[I[t]], M[K[t]]
+        x0, y0 = np.flatnonzero(a > 0), np.flatnonzero(b > 0)
+        starts[:] = 0
+        starts[0] = U[first[t]]
+        starts[1] = U[second[t]]
+        for x in x0:
+            starts[2] += a[x] * X[x]
+        for y in y0:
+            starts[2] -= b[y] * X[y]
+        n = np.sqrt((starts[2] ** 2).sum())
+        starts[2] = starts[2] / n if n > 0 else starts[0]
+        for k in range(min(3, d)):
+            starts[3 + k, k] = 1.0
+        high, low = -1.0, 1e300
+        u, v = starts[0].copy(), starts[0].copy()
+        for k in range(3 + min(3, d)):
+            s1, s2 = _line(starts[k], X, x0, y0, a, b, C, power, g)
+            if s1 > high:
+                high = s1
+                u = starts[k].copy()
+            if s2 < low:
+                low = s2
+                v = starts[k].copy()
+        for k in (0, 2):  # largest cost, from the best random line and from the line through the means
+            q = starts[k].copy()
+            best = _line(q, X, x0, y0, a, b, C, power, g)[0]
+            for _ in range(steps):
+                n = np.sqrt((g**2).sum())
+                if n == 0:
+                    break
+                better = False
+                for mix in (0.0, 1.0):
+                    z = mix * q + g / n
+                    z = z / np.sqrt((z**2).sum())
+                    s1, s2 = _line(z, X, x0, y0, a, b, C, power, h)
+                    if s2 < low:
+                        low = s2
+                        v = z.copy()
+                    if s1 > best * (1 + 1e-7):
+                        best = s1
+                        q = z.copy()
+                        g[:] = h
+                        better = True
+                        break
+                if not better:
+                    break
+            high = max(high, best)
+        size = 0.7
+        for _ in range(steps):  # smallest cost of a plan
+            z = np.random.standard_normal(d)
+            z = v + size * z / np.sqrt((z**2).sum())
+            z = z / np.sqrt((z**2).sum())
+            s1, s2 = _line(z, X, x0, y0, a, b, C, power, h)
+            high = max(high, s1)
+            if s2 < low:
+                low = s2
+                v = z.copy()
+            size *= 0.9
+        out[t, 0] = high
+        out[t, 1] = low
+    return out
+
+
 def sliced_family(M, C, X, I, K, r, npj=100):
+    """Six sliced quantities: the mean cost along random lines (sw), the mean with weights that emphasize large costs (ebsw) and
+    the largest cost over all directions (maxsw), and the same for the plans between the original places, with the mean (pwd),
+    the mean with weights that emphasize small costs (est) and the smallest cost over all directions (swgg)."""
     U = r.standard_normal((npj, X.shape[1]))
     U /= np.linalg.norm(U, axis=1, keepdims=True)
     P = U @ X.T
     Z = _slices(M, P, np.argsort(P, 1), C, I, K)
+    E = extreme_lines(M, C, X, U, Z, I, K)
     s, l = Z[..., 0].astype(float), Z[..., 1].astype(float)
     sc = l.mean()
     e = (s + 1e-6 * sc) / (s + 1e-6 * sc).sum(1, keepdims=True)
     q = -10 * l / sc
     q = np.exp(q - q.max(1, keepdims=True))
     q /= q.sum(1, keepdims=True)
-    return dict(sw=s.mean(1), pwd=l.mean(1), ebsw=(e * s).sum(1), est=(q * l).sum(1), maxsw=s.max(1), swgg=l.min(1))
+    return dict(sw=s.mean(1), pwd=l.mean(1), ebsw=(e * s).sum(1), est=(q * l).sum(1), maxsw=E[:, 0], swgg=E[:, 1])
+
+
+def extreme_lines(M, C, X, U, Z, I, K, power=1.0):
+    """Largest and smallest cost over all directions from the costs Z along the lines U."""
+    A = [np.ascontiguousarray(v, float) for v in (M, X, C, U)]
+    return _extreme_lines(*A, Z[..., 0].argmax(1), Z[..., 1].argmin(1), I, K, power)
 
 
 # relaxations
@@ -245,17 +366,16 @@ def scale(D, w):
     return (1 / q[o])[np.searchsorted(c, c[-1] / 2)]
 
 
-def sliced_regression(F, at, w):
-    """Nonnegative regression on the six sliced quantities, with or without the condition that the weights sum to one."""
-    from scipy.optimize import nnls
+def least_squares(Z, w):
+    """Weights of the columns of Z that minimize the squared error of the costs w, without an intercept."""
+    size = Z.mean(0)
+    return np.linalg.lstsq(Z / size, w, rcond=None)[0] / size
 
-    Z = np.stack([F[k] for k in SLICED], 1)
-    a = Z[at] / w[:, None]
-    one = np.ones(len(w))
-    c1, _ = nnls(np.r_[a, 1e3 * np.ones((1, 6))], np.r_[one, 1e3])
-    c2, _ = nnls(a, one)
-    e1, e2 = (np.mean(np.abs(a @ c - 1)) for c in (c1, c2))
-    return Z @ (c1 if len(w) < 30 or e1 <= e2 else c2)
+
+def sliced_regression(F, at, w):
+    """Linear regression on the six sliced quantities (Nguyen and others 2026, model with all quantities and free weights)."""
+    Z = np.stack([F[k] for k in SLICED], 1).astype(float)
+    return np.maximum(Z @ least_squares(Z[at], w), 0)
 
 
 def supervised_tree(M, C, I, K, at, w):
